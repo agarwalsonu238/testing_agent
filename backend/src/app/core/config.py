@@ -3,7 +3,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import SecretStr, model_validator
+from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Credentials that make Claude Code bill the API instead of the developer's subscription.
@@ -41,6 +41,9 @@ class Settings(BaseSettings):
     claude_bin: str = "claude"
     claude_code_version: str = "2.1.328"  # pinned; re-check headless auth after every upgrade
     claude_model: str | None = None  # empty = Claude Code's default for the login
+    # Passed as `--effort` to every agent run, so test runs don't follow the effort in your own
+    # ~/.claude/settings.json. Not named CLAUDE_EFFORT: a parent Claude Code session exports that.
+    claude_effort_level: Literal["low", "medium", "high", "xhigh", "max"] | None = None
     claude_run_timeout_s: int = 1200
     claude_code_oauth_token: SecretStr | None = None  # optional, from `claude setup-token`
     # Read only so the backend can refuse to start a run while they are set.
@@ -94,6 +97,12 @@ class Settings(BaseSettings):
     app_repo_git_url: str | None = None  # e.g. https://github.com/org/app-repo.git
     app_repo_git_token: SecretStr | None = None  # PAT with read access, for a private repo
     app_repo_git_ref: str = "main"  # branch/tag Check my change diffs against when cloned here
+
+    @field_validator("claude_effort_level", mode="before")
+    @classmethod
+    def _empty_effort_is_unset(cls, value: object) -> object:
+        """`CLAUDE_EFFORT_LEVEL=` (empty) in .env means "not set", like CLAUDE_MODEL."""
+        return None if value == "" else value
 
     @model_validator(mode="after")
     def _check_reviewer(self) -> "Settings":

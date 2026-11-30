@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from app.core.config import Settings, child_process_env
 from app.integrations.claude_code import (
@@ -112,6 +113,41 @@ def test_argv_never_bare_and_prompt_not_in_argv(tmp_path: Path) -> None:
     assert "SECRET PROMPT" not in argv
     assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
     assert argv[argv.index("--agent") + 1] == "code-reviewer"
+
+
+def _argv(settings: Settings, tmp_path: Path) -> list[str]:
+    return ClaudeCode(settings).build_argv(
+        AgentInvocation(
+            prompt="p",
+            cwd=tmp_path,
+            agents_json="{}",
+            agent="qa-lead",
+            allowed_tools=[],
+            disallowed_tools=[],
+            add_dirs=[],
+            mcp_config=None,
+            json_schema=None,
+            raw_log=tmp_path / "raw.jsonl",
+        )
+    )
+
+
+def test_argv_passes_model_and_effort_when_set(tmp_path: Path) -> None:
+    argv = _argv(Settings(claude_model="claude-sonnet-5-5", claude_effort_level="medium"), tmp_path)
+    assert argv[argv.index("--model") + 1] == "claude-sonnet-5-5"
+    assert argv[argv.index("--effort") + 1] == "medium"
+
+
+def test_argv_leaves_model_and_effort_to_claude_code_when_unset(tmp_path: Path) -> None:
+    argv = _argv(Settings(claude_model=None, claude_effort_level=None), tmp_path)
+    assert "--model" not in argv
+    assert "--effort" not in argv
+
+
+def test_effort_level_empty_means_unset_and_bad_value_fails() -> None:
+    assert Settings(claude_effort_level="").claude_effort_level is None
+    with pytest.raises(ValidationError):
+        Settings(claude_effort_level="extreme")
 
 
 def test_child_env_strips_billing_credentials(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -220,6 +220,8 @@ class ClaudeCode:
         ]
         if s.claude_model:
             argv += ["--model", s.claude_model]
+        if s.claude_effort_level:
+            argv += ["--effort", s.claude_effort_level]
         if inv.mcp_config is not None:
             argv += ["--mcp-config", str(inv.mcp_config), "--strict-mcp-config"]
         if inv.json_schema is not None:
