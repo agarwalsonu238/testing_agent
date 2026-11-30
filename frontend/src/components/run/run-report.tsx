@@ -8,6 +8,7 @@ import { useState } from "react";
 import { Tag, VerdictBadge } from "@/components/badges";
 import { FindingCard } from "@/components/finding-card";
 import { ApiReferenceView } from "@/components/run/api-reference-view";
+import { DeveloperQuestions } from "@/components/run/developer-questions";
 import { RunLog } from "@/components/run/run-log";
 import {
   AgentSteps,
@@ -73,11 +74,18 @@ function RerunButton({ run }: { run: RunDetail }) {
   const p = run.params;
   const target = { app_url: p.app_url ?? undefined, app_repo_path: p.app_repo_path ?? undefined };
   const start = () => {
+    const ask = { ask_on_failure: p.ask_on_failure ?? false };
     if (run.kind === "agent" && p.agent && p.task) {
-      return startAgentRun({ agent: p.agent, task: p.task, route: p.route ?? undefined, mode: p.mode, ...target });
+      return startAgentRun({ agent: p.agent, task: p.task, route: p.route ?? undefined, mode: p.mode, ...ask, ...target });
     }
     if (run.kind === "check-change") {
-      return startCheckChange({ mode: p.mode, base_ref: p.base_ref ?? undefined, flow: p.flow ?? undefined, ...target });
+      return startCheckChange({
+        mode: p.mode,
+        base_ref: p.base_ref ?? undefined,
+        flow: p.flow ?? undefined,
+        ...ask,
+        ...target,
+      });
     }
     if (run.kind === "quick-scan") return startQuickScan(p.mode, target);
     return null;
@@ -327,6 +335,8 @@ export function RunReport() {
           </p>
         )}
       </header>
+
+      <DeveloperQuestions run={data} onAnswered={() => run.reload()} />
 
       {hasPipeline ? (
         <>

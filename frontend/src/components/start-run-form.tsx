@@ -62,6 +62,7 @@ export function StartRunForm({ variant }: { variant: Variant }) {
   const [appUrl, setAppUrl] = useState("");
   const [repoPath, setRepoPath] = useState("");
   const [approvePlan, setApprovePlan] = useState(true);
+  const [askOnFailure, setAskOnFailure] = useState(true);
   const [busy, setBusy] = useState(false);
   const [picking, setPicking] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -115,6 +116,7 @@ export function StartRunForm({ variant }: { variant: Variant }) {
           base_ref: baseRef.trim() || undefined,
           flow: text.trim() || undefined,
           approve_plan: approvePlan,
+          ask_on_failure: askOnFailure,
           ...target,
         });
       } else {
@@ -124,6 +126,7 @@ export function StartRunForm({ variant }: { variant: Variant }) {
           route: route.trim() || undefined,
           mode,
           approve_plan: approvePlan,
+          ask_on_failure: askOnFailure,
           ...target,
         });
       }
@@ -285,6 +288,25 @@ export function StartRunForm({ variant }: { variant: Variant }) {
             <span className="block text-xs text-muted-foreground">
               The run writes and reviews the cases, then waits for your go-ahead. You can untick any case. Nothing is tested until
               you approve.
+            </span>
+          </span>
+        </label>
+      )}
+
+      {variant.kind !== "quick-scan" && (
+        <label className="flex max-w-2xl items-start gap-2 text-sm">
+          <input
+            type="checkbox"
+            className="mt-1"
+            checked={askOnFailure}
+            disabled={busy}
+            onChange={(e) => setAskOnFailure(e.target.checked)}
+          />
+          <span>
+            Ask me when something fails
+            <span className="block text-xs text-muted-foreground">
+              When a check fails, the agent pauses and asks on the run page whether that&apos;s expected. Answer yes, no or
+              explain, and it carries on testing on that basis. No answer within 15 minutes counts as not expected.
             </span>
           </span>
         </label>

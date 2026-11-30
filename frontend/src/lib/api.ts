@@ -151,6 +151,8 @@ export type RunParams = {
   source_run_id: string | null;
   test_id: string | null;
   approve_plan: boolean;
+  /** Agents may pause and ask the developer whether a failure is expected (older runs: absent). */
+  ask_on_failure?: boolean;
 };
 
 export type RunCounts = { open: number; total: number };
@@ -181,6 +183,26 @@ export type TestCase = {
   review_status: "approved" | "rewritten" | "rejected" | null;
 };
 
+/** An agent asked the developer, mid-test, whether something it saw is expected. */
+export type DeveloperQuestion = {
+  id: string;
+  agent: string;
+  source: string;
+  case_id: string | null;
+  question: string;
+  observed: string;
+  failed_check: string | null;
+  /** Relative to the run folder. */
+  screenshot: string | null;
+  asked_at: string;
+  expires_at: string;
+  status: "waiting" | "answered" | "timed_out";
+  /** null: not answered, or answered with an explanation only. */
+  expected: boolean | null;
+  note: string | null;
+  answered_at: string | null;
+};
+
 /** Where a Check my change / agent run is in its pipeline; null for runs that have none. */
 export type RunStageName = "planning" | "reviewing" | "awaiting_approval" | "running" | "reporting" | "done";
 
@@ -201,6 +223,8 @@ export type RunDetail = Omit<RunSummary, "mode"> & {
   artifacts: Artifact[];
   api_references: ApiReference[];
   saved_test: SavedTestInfo | null;
+  /** Questions agents asked you during the run (absent on older runs). */
+  questions?: DeveloperQuestion[];
   counts: RunCounts;
   report_summary: string;
   can_save_as_test: boolean;
@@ -277,11 +301,24 @@ export type RunTarget = { app_url?: string; app_repo_path?: string };
 export const startQuickScan = (mode: RunMode, target: RunTarget = {}) =>
   post<RunDetail>("/runs/quick-scan", { mode, ...target });
 export const startCheckChange = (
-  body: { mode: RunMode; base_ref?: string; flow?: string; approve_plan?: boolean } & RunTarget,
+  body: { mode: RunMode; base_ref?: string; flow?: string; approve_plan?: boolean; ask_on_failure?: boolean } & RunTarget,
 ) => post<RunDetail>("/runs/check-change", body);
 export const startAgentRun = (
-  body: { agent: string; task: string; route?: string; mode: RunMode; approve_plan?: boolean } & RunTarget,
+  body: {
+    agent: string;
+    task: string;
+    route?: string;
+    mode: RunMode;
+    approve_plan?: boolean;
+    ask_on_failure?: boolean;
+  } & RunTarget,
 ) => post<RunDetail>("/runs/agent", body);
+/** Answer an agent's "is this expected?": yes/no, an explanation, or both. */
+export const answerQuestion = (runId: string, questionId: string, body: { expected: boolean | null; note?: string }) =>
+  post<DeveloperQuestion>(
+    `/runs/${encodeURIComponent(runId)}/questions/${encodeURIComponent(questionId)}/answer`,
+    body,
+  );
 export const saveAsTest = (runId: string, body: { title?: string; folder?: "isolated" | "live" }) =>
   post<RunDetail>(`/runs/${encodeURIComponent(runId)}/save-test`, body);
 

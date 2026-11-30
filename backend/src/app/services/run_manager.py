@@ -5,8 +5,11 @@ finish ends as BLOCKED with a reason. Runs cut off by a restart are marked BLOCK
 """
 
 import asyncio
+import contextlib
 import logging
+import time
 from collections.abc import Awaitable, Callable
+from datetime import timedelta
 from pathlib import Path
 from typing import Literal
 
@@ -14,6 +17,8 @@ from app.core.errors import BlockedError, ConflictError, NotFoundError, Precondi
 from app.schemas.runs import (
     AgentResult,
     Artifact,
+    AskRequest,
+    DeveloperQuestion,
     EvidenceKind,
     Finding,
     RunEvent,
@@ -34,6 +39,9 @@ logger = logging.getLogger(__name__)
 
 Level = Literal["info", "warn", "error"]
 
+# Most questions a single run may ask the developer; past this the agent decides on its own.
+MAX_QUESTIONS = 30
+
 
 class RunContext:
     """What a job uses to report progress and results. Writes go straight to the run folder."""
@@ -46,6 +54,10 @@ class RunContext:
         self._seq = len(store.read_events(record.id, 0))
         self._approved = asyncio.Event()
         self.skipped_case_ids: set[str] = set()
+        self._answered: dict[str, asyncio.Event] = {}
+        # Time spent waiting for the developer's answers, so agent timeouts can leave it out.
+        self._paused_total = 0.0
+        self._pause_started: float | None = None
 
     def event(self, message: str, level: Level = "info", source: str = "run") -> None:
         self._seq += 1
@@ -76,6 +88,124 @@ class RunContext:
         self.skipped_case_ids = skip
         self._approved.set()
 
+    # --- Questions to the developer ("is this expected?") ---
+
+    def paused_seconds(self) -> float:
+        """Total seconds the run has spent waiting for an answer, including a wait in progress."""
+        ongoing = 0.0 if self._pause_started is None else time.monotonic() - self._pause_started
+        return self._paused_total + ongoing
+
+    def ask(self, req: AskRequest, timeout_s: float) -> DeveloperQuestion:
+        """Record an agent's question; it waits until `answer`, or `timeout_s` passes.
+
+        Raises ConflictError when the run doesn't ask questions or has asked too many.
+        """
+        if not self.record.params.ask_on_failure:
+            raise ConflictError("This run wasn't started with 'Ask me when something fails'")
+        if len(self.record.questions) >= MAX_QUESTIONS:
+            raise ConflictError(
+                f"This run already asked {MAX_QUESTIONS} questions; decide without asking"
+            )
+        asked = now()
+        question = DeveloperQuestion(
+            id=f"q{len(self.record.questions) + 1}",
+            agent=req.agent,
+            source=req.source,
+            case_id=(req.case_id or "").strip().upper() or None,
+            question=req.question.strip(),
+            observed=req.observed.strip(),
+            failed_check=(req.failed_check or "").strip() or None,
+            screenshot=self._evidence_path(req.screenshot),
+            asked_at=asked,
+            expires_at=asked + timedelta(seconds=timeout_s),
+        )
+        self.record.questions.append(question)
+        self._answered[question.id] = asyncio.Event()
+        self._update_pause()
+        self.save()
+        self.event(f"Waiting for your answer: {question.question}", "warn", question.agent)
+        return question
+
+    def answer(
+        self, question_id: str, expected: bool | None, note: str | None
+    ) -> DeveloperQuestion:
+        """Store the developer's answer and wake the agent waiting for it.
+
+        Raises NotFoundError for an unknown question, ConflictError when it isn't waiting.
+        """
+        question = self._question(question_id)
+        self._expire_if_due(question)
+        if question.status != "waiting":
+            raise ConflictError("This question isn't waiting for an answer any more")
+        question.status, question.expected = "answered", expected
+        question.note, question.answered_at = note, now()
+        verdict = {True: "expected", False: "not expected", None: "explained"}[expected]
+        self.event(f"You answered {question.id}: {verdict}", source=question.agent)
+        self._close(question)
+        return question
+
+    async def wait_for_answer(self, question_id: str, wait_s: float) -> DeveloperQuestion:
+        """The question once answered or timed out, or as it is after `wait_s` seconds."""
+        question = self._question(question_id)
+        event = self._answered.get(question.id)
+        remaining = (question.expires_at - now()).total_seconds()
+        if question.status == "waiting" and event is not None and remaining > 0 and wait_s > 0:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(event.wait(), min(wait_s, remaining))
+        self._expire_if_due(question)
+        return question
+
+    def close_questions(self, source: str | None = None) -> None:
+        """Time out questions still waiting (all, or one agent call's) once nobody will read
+        the answer: the call ended or the run is finishing."""
+        for question in self.record.questions:
+            if question.status == "waiting" and source in (None, question.source):
+                question.status = "timed_out"
+                self._close(question)
+
+    def _question(self, question_id: str) -> DeveloperQuestion:
+        found = next((q for q in self.record.questions if q.id == question_id), None)
+        if found is None:
+            raise NotFoundError("Question not found")
+        return found
+
+    def _expire_if_due(self, question: DeveloperQuestion) -> None:
+        if question.status == "waiting" and now() >= question.expires_at:
+            question.status = "timed_out"
+            self.event(
+                f"No answer to {question.id} in time; the agent treats it as not expected",
+                "warn",
+                question.agent,
+            )
+            self._close(question)
+
+    def _close(self, question: DeveloperQuestion) -> None:
+        event = self._answered.pop(question.id, None)
+        if event is not None:
+            event.set()
+        self._update_pause()
+        self.save()
+
+    def _update_pause(self) -> None:
+        waiting = any(q.status == "waiting" for q in self.record.questions)
+        if waiting and self._pause_started is None:
+            self._pause_started = time.monotonic()
+        elif not waiting and self._pause_started is not None:
+            self._paused_total += time.monotonic() - self._pause_started
+            self._pause_started = None
+
+    def _evidence_path(self, raw: str | None) -> str | None:
+        """A screenshot path inside this run folder, relative to it; anything else is dropped."""
+        if not raw or not raw.strip():
+            return None
+        path = Path(raw.strip())
+        resolved = (path if path.is_absolute() else self.dir / path).resolve()
+        try:
+            rel = resolved.relative_to(self.dir)
+        except ValueError:
+            return None
+        return rel.as_posix() if resolved.is_file() else None
+
     def add_findings(self, findings: list[Finding]) -> None:
         start = len(self.record.findings)
         for offset, finding in enumerate(findings, start=1):
@@ -99,6 +229,7 @@ class RunContext:
         self.store.save(self.record)
 
     def finish(self, blocked_reason: str | None = None) -> None:
+        self.close_questions()
         record = self.record
         if blocked_reason:
             record.verdict = "BLOCKED"
@@ -196,6 +327,52 @@ class RunManager:
         if ctx is None or ctx.record.id != run_id or not ctx.waiting_for_approval:
             raise ConflictError("This run isn't waiting for approval")
         ctx.approve({c.strip().upper() for c in skip})
+
+    def _running_ctx(self, run_id: str) -> RunContext | None:
+        ctx = self._ctx
+        if ctx is None or ctx.record.id != run_id or self.active_run_id != run_id:
+            return None
+        return ctx
+
+    async def ask(self, run_id: str, req: AskRequest, timeout_s: float) -> DeveloperQuestion:
+        """An agent of the active run asks the developer a question.
+
+        Raises NotFoundError for an unknown run, ConflictError when it isn't running or can't ask.
+        """
+        await self.get(run_id)
+        ctx = self._running_ctx(run_id)
+        if ctx is None:
+            raise ConflictError("This run isn't running")
+        return ctx.ask(req, timeout_s)
+
+    async def question(self, run_id: str, question_id: str, wait_s: float) -> DeveloperQuestion:
+        """A question of a run; while it is waiting, wait up to `wait_s` seconds for the answer.
+
+        Raises NotFoundError for an unknown run or question.
+        """
+        ctx = self._running_ctx(run_id)
+        if ctx is not None:
+            return await ctx.wait_for_answer(question_id, wait_s)
+        record = await self.get(run_id)
+        found = next((q for q in record.questions if q.id == question_id), None)
+        if found is None:
+            raise NotFoundError("Question not found")
+        return found
+
+    async def answer(
+        self, run_id: str, question_id: str, expected: bool | None, note: str | None
+    ) -> DeveloperQuestion:
+        """The developer answers a waiting question; the agent that asked carries on.
+
+        Raises NotFoundError (run or question), ConflictError when it isn't waiting any more.
+        """
+        record = await self.get(run_id)
+        ctx = self._running_ctx(run_id)
+        if ctx is None:
+            if not any(q.id == question_id for q in record.questions):
+                raise NotFoundError("Question not found")
+            raise ConflictError("This run has finished, so the question can't be answered now")
+        return ctx.answer(question_id, expected, note)
 
     async def wait(self) -> None:
         """Wait for the active run (tests and shutdown)."""

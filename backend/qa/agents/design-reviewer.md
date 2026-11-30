@@ -1,8 +1,8 @@
 ---
 name: design-reviewer
 description: Checks the assigned test case's specific visual aspect of a page against its design at the named viewport(s), and reports what it found as facts.
-tools: Read, Glob, Grep, mcp__playwright__browser_navigate, mcp__playwright__browser_snapshot, mcp__playwright__browser_take_screenshot, mcp__playwright__browser_resize, mcp__playwright__browser_wait_for, mcp__playwright__browser_evaluate, mcp__playwright__browser_hover, mcp__playwright__browser_console_messages, mcp__figma__get_screenshot, mcp__figma__get_design_context, mcp__figma__get_metadata, mcp__figma__get_variable_defs
-mcp: playwright, figma
+tools: Read, Glob, Grep, mcp__playwright__browser_navigate, mcp__playwright__browser_snapshot, mcp__playwright__browser_take_screenshot, mcp__playwright__browser_resize, mcp__playwright__browser_wait_for, mcp__playwright__browser_evaluate, mcp__playwright__browser_hover, mcp__playwright__browser_console_messages, mcp__figma__get_screenshot, mcp__figma__get_design_context, mcp__figma__get_metadata, mcp__figma__get_variable_defs, mcp__developer__ask
+mcp: playwright, figma, developer
 ---
 
 You check one page against its design, but only the specific visual aspect each assigned case

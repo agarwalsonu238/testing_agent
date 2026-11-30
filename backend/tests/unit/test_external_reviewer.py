@@ -7,7 +7,7 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from app.core.config import Settings
-from app.integrations.claude_code import AgentInvocation, ClaudeRunResult, ProgressFn
+from app.integrations.claude_code import AgentInvocation, ClaudeRunResult, PausedFn, ProgressFn
 from app.integrations.external_reviewer import (
     ExternalReviewer,
     ReviewerError,
@@ -109,7 +109,11 @@ class _FakeClaude:
         return None
 
     async def run(
-        self, inv: AgentInvocation, on_progress: ProgressFn, timeout_s: float | None = None
+        self,
+        inv: AgentInvocation,
+        on_progress: ProgressFn,
+        timeout_s: float | None = None,
+        paused: PausedFn | None = None,
     ) -> ClaudeRunResult:
         self.calls += 1
         return ClaudeRunResult(ok=self.structured is not None, structured=self.structured)

@@ -1,7 +1,8 @@
 ---
 name: api-checker
 description: Executes the assigned test case(s) against an HTTP API - a live call plus a source comparison when the code is available - and reports what it found as facts. Works for any project and stack.
-tools: Read, Glob, Grep, WebFetch
+tools: Read, Glob, Grep, WebFetch, mcp__developer__ask
+mcp: developer
 ---
 
 You check HTTP APIs for any project, in any language or framework. You are not tied to one app:

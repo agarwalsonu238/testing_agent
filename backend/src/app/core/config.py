@@ -45,6 +45,10 @@ class Settings(BaseSettings):
     # ~/.claude/settings.json. Not named CLAUDE_EFFORT: a parent Claude Code session exports that.
     claude_effort_level: Literal["low", "medium", "high", "xhigh", "max"] | None = None
     claude_run_timeout_s: int = 1200
+    # How long an agent waits for the developer to answer "is this expected?" (runs with
+    # "Ask me when something fails" on). No answer counts as "not expected". The wait doesn't
+    # count toward claude_run_timeout_s.
+    ask_answer_timeout_s: int = 900
     claude_code_oauth_token: SecretStr | None = None  # optional, from `claude setup-token`
     # Read only so the backend can refuse to start a run while they are set.
     anthropic_api_key: SecretStr | None = None
@@ -165,6 +169,22 @@ def child_process_env(settings: Settings) -> dict[str, str]:
     if settings.claude_code_oauth_token:
         env["CLAUDE_CODE_OAUTH_TOKEN"] = settings.claude_code_oauth_token.get_secret_value()
     return env
+
+
+class AskSettings(BaseSettings):
+    """Settings of the `ask` MCP server an agent run starts (app/ask_developer_mcp.py).
+
+    It runs with the app under test as its working directory, so it reads only its own
+    `QA_ASK_*` variables, set by the backend in the run's MCP config, never a `.env` file.
+    """
+
+    model_config = SettingsConfigDict(env_prefix="QA_ASK_", extra="ignore")
+
+    url: str  # .../api/v1/runs/<run id>/questions
+    agent: str
+    source: str
+    max_wait_s: float = 960.0  # safety net; the backend times the question out first
+    api_key: SecretStr | None = None  # the backend's API_AUTH_TOKEN, when it has one
 
 
 @lru_cache

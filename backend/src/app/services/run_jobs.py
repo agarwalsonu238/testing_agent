@@ -97,6 +97,7 @@ async def start_check_change(
         base_ref=req.base_ref,
         flow=req.flow,
         approve_plan=req.approve_plan,
+        ask_on_failure=req.ask_on_failure,
         **_target_params(deps, req),
     )
 
@@ -119,6 +120,7 @@ async def start_agent_run(manager: RunManager, deps: AgentDeps, req: AgentRunReq
         task=req.task,
         route=req.route,
         approve_plan=req.approve_plan,
+        ask_on_failure=req.ask_on_failure,
         **_target_params(deps, req),
     )
     title = f"{req.agent}" + (f" · {req.route}" if req.route else "")

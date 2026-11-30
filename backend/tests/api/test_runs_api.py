@@ -10,7 +10,7 @@ from pydantic import SecretStr
 from app.api.deps import get_claude
 from app.core.config import Settings, get_settings
 from app.integrations import git
-from app.integrations.claude_code import AgentInvocation, ClaudeRunResult, ProgressFn
+from app.integrations.claude_code import AgentInvocation, ClaudeRunResult, PausedFn, ProgressFn
 from app.schemas.runs import AgentResult, Finding, RunParams
 from app.services.agents import QA_LEAD
 from app.services.run_manager import RunManager
@@ -80,7 +80,11 @@ class _FakeClaudeCode:
         return None
 
     async def run(
-        self, inv: AgentInvocation, on_progress: ProgressFn, timeout_s: float | None = None
+        self,
+        inv: AgentInvocation,
+        on_progress: ProgressFn,
+        timeout_s: float | None = None,
+        paused: PausedFn | None = None,
     ) -> ClaudeRunResult:
         self.agents_called.append(inv.agent)
         self.invocations.append(inv)

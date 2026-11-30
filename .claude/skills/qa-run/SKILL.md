@@ -43,8 +43,10 @@ before anything runs, and tests every one of them before the slower code/design 
    # or
    curl -s -X POST http://127.0.0.1:8400/api/v1/runs/check-change \
      -H 'content-type: application/json' \
-     -d '{"mode": "mocked", "flow": "<the flow text, or omit the key entirely>"}'
+     -d '{"mode": "mocked", "ask_on_failure": true, "flow": "<the flow text, or omit the key entirely>"}'
    ```
+   `ask_on_failure: true` lets the agent pause and ask the developer whether a failure is
+   expected (step 3); drop it only if they say they won't be around to answer.
    - `412` means a billed credential (`ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN`) is set in the
      backend's environment — tell the developer to remove it from their shell profile and `.env`
      so Claude Code uses their subscription, then retry.
@@ -56,6 +58,24 @@ before anything runs, and tests every one of them before the slower code/design 
    ```bash
    curl -s http://127.0.0.1:8400/api/v1/runs/<id>
    ```
+
+   **If the agent asks you something** (`questions[]` has an entry with `"status": "waiting"`), it
+   has paused on a failure and is waiting for the developer — relay it straight away, don't keep
+   polling silently. Ask with AskUserQuestion: the `question`, plus `observed`, `failed_check` and
+   `case_id` as context (and the screenshot link `http://127.0.0.1:4000/runs/<id>` if they want to
+   look), with the options "Yes, it's expected" and "No, it's a bug" (the free-text "Other" answer
+   is their explanation). Then send exactly what they chose:
+   ```bash
+   curl -s -X POST http://127.0.0.1:8400/api/v1/runs/<id>/questions/<qid>/answer \
+     -H 'content-type: application/json' -d '{"expected": true}'   # yes, it's expected
+   #  '{"expected": false}'                                         # no, it's a bug
+   #  '{"expected": null, "note": "<their explanation>"}'           # explanation only
+   #  add "note" to a yes/no too when they gave a reason
+   ```
+   Never answer on the developer's behalf — if they don't reply, leave it; after
+   `ASK_ANSWER_TIMEOUT_S` (15 min by default) the agent treats it as not expected and carries on.
+   A `409` means the question already timed out or the run ended; tell them and keep polling.
+
    While waiting, you can show the live log instead of polling blind:
    ```bash
    curl -s "http://127.0.0.1:8400/api/v1/runs/<id>/events?after=0"

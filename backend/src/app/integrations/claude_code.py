@@ -27,6 +27,8 @@ _STREAM_LIMIT = 64 * 1024 * 1024  # tool results can carry base64 screenshots
 _JSON_FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
 ProgressFn = Callable[[str, str], None]  # (level, message)
+PausedFn = Callable[[], float]  # seconds the run has spent waiting for the developer so far
+_DEADLINE_TICK_S = 2.0
 
 
 class ClaudeCodeError(Exception):
@@ -196,6 +198,14 @@ class AgentInvocation:
     mcp_config: Path | None
     json_schema: dict[str, Any] | None
     raw_log: Path
+    env: dict[str, str] = field(default_factory=dict)  # on top of child_process_env
+
+
+async def _extend_deadline(scope: asyncio.Timeout, deadline: float, paused: PausedFn) -> None:
+    """Keep the run's timeout `paused()` seconds past its original deadline."""
+    while True:
+        await asyncio.sleep(_DEADLINE_TICK_S)
+        scope.reschedule(deadline + paused())
 
 
 class ClaudeCode:
@@ -246,8 +256,14 @@ class ClaudeCode:
             )
 
     async def run(
-        self, inv: AgentInvocation, on_progress: ProgressFn, timeout_s: float | None = None
+        self,
+        inv: AgentInvocation,
+        on_progress: ProgressFn,
+        timeout_s: float | None = None,
+        paused: PausedFn | None = None,
     ) -> ClaudeRunResult:
+        """Run one agent. `paused` reports time spent waiting for the developer's answers;
+        the timeout is pushed back by that much, so a slow answer doesn't stop the agent."""
         self.ensure_no_billed_credentials()
         argv = self.build_argv(inv)
         timeout = timeout_s or self._settings.claude_run_timeout_s
@@ -255,7 +271,7 @@ class ClaudeCode:
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 cwd=inv.cwd,
-                env=child_process_env(self._settings),
+                env={**child_process_env(self._settings), **inv.env},
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -286,8 +302,12 @@ class ClaudeCode:
         parser = StreamParser()
         stderr_task = asyncio.create_task(drain_stderr())
         stopped_reason: str | None = None
+        deadline = asyncio.get_running_loop().time() + timeout
+        extender: asyncio.Task[None] | None = None
         try:
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout_at(deadline) as scope:
+                if paused is not None:
+                    extender = asyncio.create_task(_extend_deadline(scope, deadline, paused))
                 with inv.raw_log.open("a", encoding="utf-8") as raw:
                     async for line in proc.stdout:
                         try:
@@ -320,9 +340,11 @@ class ClaudeCode:
                 proc.kill()
             raise
         finally:
-            stderr_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await stderr_task
+            for task in (stderr_task, extender):
+                if task is not None:
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
 
         result = parser.finish()
         if stopped_reason:

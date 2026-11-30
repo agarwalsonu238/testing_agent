@@ -3,11 +3,14 @@ from typing import Annotated
 from fastapi import APIRouter, Path, Query, status
 from fastapi.responses import FileResponse
 
-from app.api.deps import DepsDep, ManagerDep
+from app.api.deps import DepsDep, ManagerDep, SettingsDep
 from app.schemas.runs import (
     AgentRunRequest,
+    AnswerRequest,
     ApproveRequest,
+    AskRequest,
     CheckChangeRequest,
+    DeveloperQuestion,
     Finding,
     FindingDecision,
     QuickScanRequest,
@@ -24,6 +27,7 @@ router = APIRouter(prefix="/runs", tags=["runs"])
 
 RunId = Annotated[str, Path(pattern=RUN_ID_PATTERN.pattern)]
 FindingId = Annotated[str, Path(pattern=r"^f\d{1,5}$")]
+QuestionId = Annotated[str, Path(pattern=r"^q\d{1,3}$")]
 
 
 @router.post("/quick-scan", response_model=RunDetail, status_code=status.HTTP_202_ACCEPTED)
@@ -78,6 +82,36 @@ async def approve_run(run_id: RunId, body: ApproveRequest, manager: ManagerDep) 
     """Let a run that is waiting on the developer carry on with the reviewed test cases."""
     await manager.approve(run_id, body.skip)
     return to_detail(await manager.get(run_id))
+
+
+@router.post(
+    "/{run_id}/questions", response_model=DeveloperQuestion, status_code=status.HTTP_201_CREATED
+)
+async def ask_question(
+    run_id: RunId, body: AskRequest, manager: ManagerDep, settings: SettingsDep
+) -> DeveloperQuestion:
+    """An agent of the running run asks the developer whether what it saw is expected."""
+    return await manager.ask(run_id, body, settings.ask_answer_timeout_s)
+
+
+@router.get("/{run_id}/questions/{question_id}", response_model=DeveloperQuestion)
+async def get_question(
+    run_id: RunId,
+    question_id: QuestionId,
+    manager: ManagerDep,
+    wait: Annotated[float, Query(ge=0, le=30)] = 0,
+) -> DeveloperQuestion:
+    """The question; while it is still waiting, hold the request up to `wait` seconds."""
+    return await manager.question(run_id, question_id, wait)
+
+
+@router.post("/{run_id}/questions/{question_id}/answer", response_model=DeveloperQuestion)
+async def answer_question(
+    run_id: RunId, question_id: QuestionId, body: AnswerRequest, manager: ManagerDep
+) -> DeveloperQuestion:
+    """The developer answers: expected (yes), not expected (no), and/or an explanation."""
+    note = body.note.strip() if body.note and body.note.strip() else None
+    return await manager.answer(run_id, question_id, body.expected, note)
 
 
 @router.post("/{run_id}/save-test", response_model=RunDetail, status_code=status.HTTP_202_ACCEPTED)

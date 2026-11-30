@@ -125,6 +125,8 @@ class RunParams(BaseModel):
     source_run_id: str | None = None
     test_id: str | None = None
     approve_plan: bool = False  # pause for the developer to approve the reviewed test cases
+    # Let executors pause and ask the developer whether a failure is expected.
+    ask_on_failure: bool = False
 
 
 class ApiField(BaseModel):
@@ -160,6 +162,30 @@ class ApiReference(BaseModel):
     raw_file: str | None = None  # relative to the run folder
 
 
+QuestionStatus = Literal["waiting", "answered", "timed_out"]
+
+
+class DeveloperQuestion(BaseModel):
+    """An executor asked the developer, mid-test, whether something it saw is expected."""
+
+    id: str  # q1, q2 ...
+    agent: str  # e.g. "functionality-tester"
+    source: str  # the agent call's evidence folder, e.g. "functionality-tester-2"
+    case_id: str | None = None
+    question: str
+    observed: str = ""
+    # Text of the recorded check this is about (e.g. the browser_wait_for text). An "expected"
+    # answer turns a failed check containing this text into a passed one.
+    failed_check: str | None = None
+    screenshot: str | None = None  # relative to the run folder
+    asked_at: datetime
+    expires_at: datetime
+    status: QuestionStatus = "waiting"
+    expected: bool | None = None  # None: not answered, or answered with an explanation only
+    note: str | None = None
+    answered_at: datetime | None = None
+
+
 class RunRecord(BaseModel):
     """Everything stored in a run folder's `run.json`."""
 
@@ -183,6 +209,7 @@ class RunRecord(BaseModel):
     activity: str | None = None  # one line on what the run is doing right now
     awaiting_approval: bool = False  # paused until the developer approves the test cases
     reviewer: str | None = None  # who reviewed the test cases, e.g. "Gemini (gemini-2.5-pro)"
+    questions: list[DeveloperQuestion] = []  # asked mid-test when ask_on_failure is on
 
 
 class RunCounts(BaseModel):
@@ -241,6 +268,7 @@ class CheckChangeRequest(TargetRequest):
     base_ref: str | None = Field(default=None, max_length=200, pattern=r"^[\w./~^@{}-]+$")
     flow: str | None = Field(default=None, max_length=4000)
     approve_plan: bool = False
+    ask_on_failure: bool = False
 
 
 class AgentRunRequest(TargetRequest):
@@ -249,12 +277,38 @@ class AgentRunRequest(TargetRequest):
     route: str | None = Field(default=None, pattern=r"^/[^\s]*$", max_length=300)
     mode: RunMode = "mocked"
     approve_plan: bool = False
+    ask_on_failure: bool = False
 
 
 class ApproveRequest(BaseModel):
     """The developer's go-ahead for the reviewed test cases; `skip` lists case IDs not to run."""
 
     skip: list[str] = Field(default_factory=list, max_length=200)
+
+
+class AskRequest(BaseModel):
+    """Sent by the `ask` tool an executor calls (see app/ask_developer_mcp.py)."""
+
+    agent: str = Field(pattern=AGENT_NAME_PATTERN)
+    source: str = Field(pattern=r"^[a-z][a-z0-9-]{1,60}$")
+    case_id: str | None = Field(default=None, max_length=20)
+    question: str = Field(min_length=3, max_length=1000)
+    observed: str = Field(default="", max_length=2000)
+    failed_check: str | None = Field(default=None, max_length=300)
+    screenshot: str | None = Field(default=None, max_length=1000)
+
+
+class AnswerRequest(BaseModel):
+    """The developer's answer: yes (expected) / no (a bug), an explanation, or both."""
+
+    expected: bool | None = None
+    note: str | None = Field(default=None, max_length=2000)
+
+    @model_validator(mode="after")
+    def _needs_something(self) -> "AnswerRequest":
+        if self.expected is None and not (self.note and self.note.strip()):
+            raise ValueError("Answer yes or no, or write an explanation")
+        return self
 
 
 class SaveTestRequest(BaseModel):

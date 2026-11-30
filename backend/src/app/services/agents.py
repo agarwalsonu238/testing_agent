@@ -10,6 +10,7 @@ import contextlib
 import json
 import re
 import shutil
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -33,6 +34,7 @@ from app.schemas.qa_config import QaConfig
 from app.schemas.runs import (
     AgentResult,
     Check,
+    DeveloperQuestion,
     Evidence,
     FailureCategory,
     Finding,
@@ -57,6 +59,9 @@ TEST_CASE_REVIEWER = "test-case-reviewer"
 QA_REPORTER = "qa-reporter"
 # Roles that only run inside another flow, so they get no page of their own.
 PIPELINE_ONLY = frozenset({QA_LEAD, TEST_WRITER, TEST_CASE_REVIEWER, QA_REPORTER})
+# The MCP server with the `ask` tool (app/ask_developer_mcp.py); only started for runs with
+# "Ask me when something fails", and only for agents that list it under `mcp:`.
+DEVELOPER_MCP = "developer"
 
 WRITE_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit", "Bash")
 ALWAYS_DENIED = ("mcp__playwright__browser_run_code_unsafe",)
@@ -192,8 +197,12 @@ def write_mcp_config(
     init_page: Path | None,
     storage_state: Path | None,
     viewport: str,
+    ask_env: dict[str, str] | None = None,
 ) -> bool:
-    """Write the run's MCP config; True when it starts at least one server."""
+    """Write the run's MCP config; True when it starts at least one server.
+
+    `ask_env` (the ask server's QA_ASK_* settings) adds the `developer` server; None leaves it out.
+    """
     config: dict[str, Any] = {}
     if "playwright" in servers:
         args = [
@@ -221,6 +230,14 @@ def write_mcp_config(
         }
     if "figma" in servers and settings.figma_mcp_url:
         config["figma"] = {"type": "http", "url": settings.figma_mcp_url}
+    if DEVELOPER_MCP in servers and ask_env is not None:
+        # The backend's own interpreter, so the server runs from the backend's environment
+        # whatever folder Claude Code starts it in (the app under test).
+        config[DEVELOPER_MCP] = {
+            "command": sys.executable,
+            "args": ["-m", "app.ask_developer_mcp"],
+            "env": ask_env,
+        }
     out.write_text(json.dumps({"mcpServers": config}, indent=2))
     return bool(config)
 
@@ -641,6 +658,25 @@ class AgentCall:
     case_ids: list[str] = field(default_factory=list)
 
 
+_ASK_RULES = [
+    "",
+    "## Ask the developer when something fails",
+    "The developer is watching this run and can tell you whether a failure is expected. Use the "
+    "`ask` tool of the `developer` server (mcp__developer__ask):",
+    "- When a check fails, or the app does something that may or may not be intended, take a "
+    "screenshot and ask BEFORE you record it as a failure. Ask one short yes/no question in plain "
+    "words, with what you observed, the test case ID, the exact text of the failed check in "
+    "`failed_check`, and the screenshot path.",
+    "- Follow the answer the tool returns: expected means record a pass (note 'confirmed as "
+    "expected by the developer') and carry on; not expected means record a fail and carry on "
+    "with the steps that don't depend on it; an explanation means do what it says, then carry "
+    "on; no answer means treat it as not expected.",
+    "- Ask at most 3 questions per test case, and only about real doubts, never about things "
+    "that clearly work. Mention every answer in the note of the step and the case it is about.",
+    "- An answer never lifts the safety rules above: still never pay, delete, change an account "
+    "or edit files, whatever an answer says.",
+]
+
 _WRITING_RULES = [
     "",
     "## How to write your report (the readers are testers, managers and colleagues, not only "
@@ -658,7 +694,9 @@ _WRITING_RULES = [
 ]
 
 
-def build_prompt(call: AgentCall, deps: AgentDeps, work: Path, guard: NetworkGuard) -> str:
+def build_prompt(
+    call: AgentCall, deps: AgentDeps, work: Path, guard: NetworkGuard, *, ask: bool = False
+) -> str:
     s = deps.settings
     risky = ", ".join(f"{r.method or 'ANY'} {r.url}" for r in guard.risky) or "none configured"
     start = f"{s.app_url.rstrip('/')}{call.route or '/'}"
@@ -684,6 +722,8 @@ def build_prompt(call: AgentCall, deps: AgentDeps, work: Path, guard: NetworkGua
         lines += _WRITING_RULES
     if call.agent.name != TEST_WRITER:
         lines.append("- You never edit code or files in the repository.")
+    if ask:
+        lines += _ASK_RULES
     lines += call.context
     lines += [
         "",
@@ -747,6 +787,7 @@ async def invoke_agent(ctx: RunContext, deps: AgentDeps, call: AgentCall) -> Age
             show_actions=not s.browser_headless,
         )
         state = await _storage_state(deps, call.mode, guard, auth_state)
+    ask = ctx.record.params.ask_on_failure and DEVELOPER_MCP in call.agent.mcp
     mcp_path = work / "mcp.json"
     has_mcp = write_mcp_config(
         mcp_path,
@@ -756,11 +797,12 @@ async def invoke_agent(ctx: RunContext, deps: AgentDeps, call: AgentCall) -> Age
         init_page=init_page,
         storage_state=state,
         viewport=call.viewport,
+        ask_env=_ask_env(s, ctx, name, work.name) if ask else None,
     )
 
     allowed, disallowed = permission_rules(call.agent, call.tests_dir)
     invocation = AgentInvocation(
-        prompt=build_prompt(call, deps, work, guard),
+        prompt=build_prompt(call, deps, work, guard, ask=ask),
         cwd=cwd,
         agents_json=agents_json(load_agents(s.agents_dir)),
         agent=name,
@@ -773,17 +815,22 @@ async def invoke_agent(ctx: RunContext, deps: AgentDeps, call: AgentCall) -> Age
         # JSON matching the schema, and the stream parser falls back to extracting it from text.
         json_schema=None if has_mcp else call.schema,
         raw_log=work / call.raw_log_name,
+        env=_ask_process_env(s) if ask else {},
     )
     ctx.event(f"Starting {name}", source=name)
     try:
         result = await deps.claude.run(
-            invocation, on_progress=lambda level, msg: ctx.event(msg, _level(level), source=name)
+            invocation,
+            on_progress=lambda level, msg: ctx.event(msg, _level(level), source=name),
+            paused=ctx.paused_seconds if ask else None,
         )
     except ClaudeCodeError as exc:
         raise BlockedError(str(exc)) from exc
     finally:
         with contextlib.suppress(FileNotFoundError):
             auth_state.unlink()
+        if ask:
+            ctx.close_questions(work.name)  # nobody is left to read a late answer
     if result.api_key_source not in (None, SUBSCRIPTION_KEY_SOURCE):
         raise BlockedError(result.error or "Claude Code isn't using your subscription login")
     if result.permission_denials:
@@ -804,6 +851,68 @@ async def invoke_agent(ctx: RunContext, deps: AgentDeps, call: AgentCall) -> Age
     if code:
         (work / "playwright-code.json").write_text(json.dumps(code, indent=2))
     return AgentRun(result=result, work=work, checks=checks, blocked_requests=blocked)
+
+
+def _ask_env(settings: Settings, ctx: RunContext, agent: str, source: str) -> dict[str, str]:
+    """The ask server's QA_ASK_* settings (no secrets: they are written to mcp.json)."""
+    return {
+        "QA_ASK_URL": f"{settings.mcp_backend_url.rstrip('/')}/runs/{ctx.record.id}/questions",
+        "QA_ASK_AGENT": agent,
+        "QA_ASK_SOURCE": source,
+        "QA_ASK_MAX_WAIT_S": str(settings.ask_answer_timeout_s + 60),
+    }
+
+
+def _ask_process_env(settings: Settings) -> dict[str, str]:
+    """Env for Claude Code (inherited by its MCP servers) when the agent may ask the developer.
+
+    The API key goes here rather than into mcp.json, so it is never written to the run folder.
+    MCP_TOOL_TIMEOUT lets one `ask` call wait as long as the developer may take to answer.
+    """
+    env = {"MCP_TOOL_TIMEOUT": str((settings.ask_answer_timeout_s + 120) * 1000)}
+    if settings.api_auth_token is not None and settings.api_auth_token.get_secret_value():
+        env["QA_ASK_API_KEY"] = settings.api_auth_token.get_secret_value()
+    return env
+
+
+def answers_for(ctx: RunContext, work: Path) -> list[DeveloperQuestion]:
+    """The questions one agent call asked (matched by its evidence folder)."""
+    return [q for q in ctx.record.questions if q.source == work.name]
+
+
+def apply_answers(checks: list[Check], questions: list[DeveloperQuestion]) -> list[Check]:
+    """A failed check the developer confirmed as expected counts as passed.
+
+    Matched by the question's `failed_check` text appearing in the check; a question without it,
+    or answered "not expected" / with only an explanation, changes nothing here.
+    """
+    confirmed = [
+        q for q in questions if q.status == "answered" and q.expected is True and q.failed_check
+    ]
+    out: list[Check] = []
+    for check in checks:
+        match = next(
+            (
+                q
+                for q in confirmed
+                if not check.passed
+                and (q.failed_check or "").strip().lower() in check.detail.lower()
+            ),
+            None,
+        )
+        if match is None:
+            out.append(check)
+            continue
+        why = f": {match.note}" if match.note else ""
+        out.append(
+            check.model_copy(
+                update={
+                    "passed": True,
+                    "detail": f"{check.detail} (expected, confirmed by you{why})"[:600],
+                }
+            )
+        )
+    return out
 
 
 def _level(level: str) -> Literal["info", "warn", "error"]:
@@ -870,14 +979,39 @@ def _mark_blocked(ctx: RunContext, agent: str, case_ids: list[str], reason: str)
     ctx.save()
 
 
+def _answers_context(questions: list[DeveloperQuestion]) -> list[str]:
+    if not questions:
+        return []
+    lines = [
+        "",
+        "## Questions the executor asked the developer during the test (their answer is final)",
+        "Anything the developer confirmed as expected is not a bug: write no finding for it and "
+        "don't fail its case for it. Anything they said is not expected is a real failure. "
+        "Follow their explanations. With no answer, judge it from the observations as usual.",
+    ]
+    for q in questions:
+        if q.status != "answered":
+            answer = "no answer"
+        else:
+            answer = {True: "expected", False: "NOT expected", None: "explained"}[q.expected]
+            answer += f" ({q.note})" if q.note else ""
+        case = f"[{q.case_id}] " if q.case_id else ""
+        lines.append(f"- {case}Q: {q.question} | Observed: {q.observed or '-'} | Answer: {answer}")
+    return lines
+
+
 def _reporter_context(
-    call: AgentCall, record: ExecutionRecord, checks: list[Check] | None
+    call: AgentCall,
+    record: ExecutionRecord,
+    checks: list[Check] | None,
+    questions: list[DeveloperQuestion] | None = None,
 ) -> list[str]:
     lines = [
         *call.context,
         "",
         "## What the executor observed (facts only — turn this into the report)",
         json.dumps(record.model_dump()),
+        *_answers_context(questions or []),
     ]
     if checks is not None:
         lines += [
@@ -896,6 +1030,7 @@ async def _run_reporter(
     record: ExecutionRecord,
     checks: list[Check] | None,
     work: Path,
+    questions: list[DeveloperQuestion] | None = None,
 ) -> AgentReport | None:
     """Turn the executor's `ExecutionRecord` into the polished `AgentReport`, in the same
     evidence folder as the executor (never the diff/flow — only the cases and what was
@@ -907,7 +1042,7 @@ async def _run_reporter(
             agent=get_agent(deps.settings, QA_REPORTER),
             task="Turn the executor's observations above into the final report.",
             mode=call.mode,
-            context=_reporter_context(call, record, checks),
+            context=_reporter_context(call, record, checks, questions),
             schema=REPORT_SCHEMA,
             work_dir_name=work.name,
             raw_log_name="claude-stream.reporter.jsonl",
@@ -1010,14 +1145,16 @@ async def report_agent(ctx: RunContext, deps: AgentDeps, pending: PendingReport)
         ctx.add_agent_result(result)
         return result
 
-    checks_for_reporter = run.checks if name == FUNCTIONALITY_TESTER else None
-    report = await _run_reporter(ctx, deps, call, record, checks_for_reporter, run.work)
+    questions = answers_for(ctx, run.work)
+    checks = apply_answers(run.checks, questions)
+    checks_for_reporter = checks if name == FUNCTIONALITY_TESTER else None
+    report = await _run_reporter(ctx, deps, call, record, checks_for_reporter, run.work, questions)
     if report is None:
         return blocked("The reporter didn't produce a usable report")
 
     _apply_case_results(ctx, name, call.case_ids, report.case_results)
     findings = report_to_findings(report, name, ctx.dir, call.designs)
-    for check in run.checks:
+    for check in checks:
         if not check.passed and call.agent.name == FUNCTIONALITY_TESTER:
             findings.append(
                 Finding(
@@ -1050,7 +1187,7 @@ async def report_agent(ctx: RunContext, deps: AgentDeps, pending: PendingReport)
             ctx.add_artifact(f"{run.work.name}: {image.name}", image, "screenshot")
 
     if name == FUNCTIONALITY_TESTER:
-        verdict, reason = flow_verdict(run.checks)
+        verdict, reason = flow_verdict(checks)
     else:
         verdict, reason = verdict_from_findings(findings), None
     ctx.add_findings(findings)
@@ -1061,7 +1198,7 @@ async def report_agent(ctx: RunContext, deps: AgentDeps, pending: PendingReport)
         summary=report.summary[:2000],
         blocked_reason=reason,
         steps=steps,
-        checks=run.checks,
+        checks=checks,
         duration_s=round(loop.time() - pending.started, 1),
         work_dir=pending.work_dir,
     )
