@@ -254,10 +254,20 @@ def test_network_guard_mocks_first_then_blocks_risky() -> None:
 def test_init_page_and_mcp_config_are_generated(tmp_path: Path) -> None:
     guard = NetworkGuard(QaConfig(risky_endpoints=[EndpointRule(url="*/pay*")]), "real")
     init = tmp_path / "init-page.ts"
-    write_init_page(QA_DIR / "init-page.template.ts", init, guard, tmp_path / "log.jsonl")
+    write_init_page(
+        QA_DIR / "init-page.template.ts", init, guard, tmp_path / "log.jsonl", show_actions=False
+    )
     text = init.read_text()
     assert "__RULES__" not in text and "__LOG_PATH__" not in text
+    assert "__SHOW_ACTIONS__" not in text
     assert '"risky": [{"url": "*/pay*"' in text
+    assert "const SHOW_ACTIONS: boolean = false;" in text  # headless: no cursor in screenshots
+
+    headed = tmp_path / "init-page-headed.ts"
+    write_init_page(
+        QA_DIR / "init-page.template.ts", headed, guard, tmp_path / "log.jsonl", show_actions=True
+    )
+    assert "const SHOW_ACTIONS: boolean = true;" in headed.read_text()
 
     mcp = tmp_path / "mcp.json"
     started = write_mcp_config(

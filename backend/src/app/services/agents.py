@@ -169,10 +169,16 @@ def permission_rules(agent: AgentDefinition, tests_dir: str = "") -> tuple[list[
 # --- Per-run files ---
 
 
-def write_init_page(template: Path, out: Path, guard: NetworkGuard, recorder_log: Path) -> None:
+def write_init_page(
+    template: Path, out: Path, guard: NetworkGuard, recorder_log: Path, *, show_actions: bool
+) -> None:
+    """Fill the init-page template. `show_actions` draws the agent's cursor and clicks in the
+    page; only for a visible (headed) browser, so headless evidence screenshots stay clean."""
     text = template.read_text()
-    text = text.replace("__RULES__", guard.as_json()).replace(
-        "__LOG_PATH__", json.dumps(str(recorder_log))
+    text = (
+        text.replace("__RULES__", guard.as_json())
+        .replace("__LOG_PATH__", json.dumps(str(recorder_log)))
+        .replace("__SHOW_ACTIONS__", json.dumps(show_actions))
     )
     out.write_text(text)
 
@@ -733,7 +739,13 @@ async def invoke_agent(ctx: RunContext, deps: AgentDeps, call: AgentCall) -> Age
     auth_state = work / ".auth-state.json"
     if "playwright" in call.agent.mcp:
         init_page = work / "init-page.ts"
-        write_init_page(s.init_page_template_path, init_page, guard, recorder)
+        write_init_page(
+            s.init_page_template_path,
+            init_page,
+            guard,
+            recorder,
+            show_actions=not s.browser_headless,
+        )
         state = await _storage_state(deps, call.mode, guard, auth_state)
     mcp_path = work / "mcp.json"
     has_mcp = write_mcp_config(
