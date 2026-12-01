@@ -250,3 +250,52 @@ async def test_claude_deadline_moves_back_by_the_paused_time(
         _invocation(tmp_path), lambda *_: None, timeout_s=0.5, paused=lambda: 5.0
     )
     assert waited.ok, waited.error
+
+
+# --- Failed checks the tester didn't ask about, and how they read ---
+
+
+def test_wait_failure_reads_plainly_without_terminal_colour_codes() -> None:
+    from app.integrations.claude_code import ToolCall
+    from app.services.agents import checks_from_recording, checks_from_tool_calls
+
+    log = (
+        "### Error\nTimeoutError: Timeout 10000ms exceeded.\nCall log:\n"
+        "\x1b[2m  - waiting for getByText('Asingh41').first() to be visible\x1b[22m"
+    )
+    calls = [
+        ToolCall("1", "mcp__playwright__browser_wait_for", {"text": "Asingh41"}, log, True),
+        ToolCall("2", "mcp__playwright__browser_wait_for", {"textGone": "Loading"}, log, True),
+    ]
+    details = [c.detail for c in checks_from_tool_calls(calls)]
+    assert details == [
+        "text 'Asingh41' is shown: not seen within 10 s",
+        "text 'Loading' is gone: still shown after 10 s",
+    ]
+    line = json.dumps(
+        {"type": "pageerror", "text": "\x1b[31mError: Minified React error #418\x1b[0m"}
+    )
+    recorded, _ = checks_from_recording([line], [])
+    assert recorded[0].detail == "Page error: Error: Minified React error #418"
+
+
+def test_only_failed_checks_nobody_asked_about_are_left() -> None:
+    from app.services.agents import unasked_failed_checks
+
+    checks = [
+        Check(source="browser_wait_for", passed=False, detail="text 'Published' is shown: x"),
+        Check(source="pageerror", passed=False, detail="Page error: React error #418"),
+        Check(source="browser_wait_for", passed=True, detail="text 'Saved' is shown"),
+    ]
+    asked = [_question(status="answered", expected=False, failed_check="Published")]
+    assert unasked_failed_checks(checks, asked) == [checks[1]]
+
+
+def test_check_location_names_the_test_cases_not_the_prompt() -> None:
+    from app.services.agents import check_location
+
+    assert check_location(["tc-2"], "pageerror") == "During TC-2 · page error"
+    assert (
+        check_location(["TC-1", "TC-8"], "browser_wait_for") == "During TC-1 to TC-8 · page check"
+    )
+    assert check_location([], "network") == "During the test · API call"

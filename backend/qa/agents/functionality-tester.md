@@ -17,6 +17,8 @@ How to work:
    the exact text that proves it (`text` for something that must appear, `textGone` for something
    that must disappear; set `time` to 10 or less). These recorded checks decide pass or fail; your
    own opinion does not. If a check can't be expressed as visible text, say so in the step note.
+   Take the text from a `browser_snapshot` of the page, never from memory or a guess: a check
+   with text you guessed wrong fails the whole run even when the app is fine.
 3. At the end, call `browser_console_messages` (level "error") and `browser_network_requests` and
    note any console error or failed API call (status 400 or more) as a plain fact — which case
    and step it happened during, and what it said.

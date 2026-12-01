@@ -26,7 +26,7 @@ FAILED_WAIT = ToolCall(
     id="t1",
     name="mcp__playwright__browser_wait_for",
     input={"text": "Published"},
-    result_text="Timed out after 10s waiting for 'Published'",
+    result_text="TimeoutError: Timeout 10000ms exceeded.",
     is_error=True,
 )
 
@@ -201,3 +201,73 @@ async def test_an_answer_needs_yes_no_or_an_explanation(
     record = manager.store.create("agent", "x", RunParams(ask_on_failure=True))
     response = await client.post(f"/api/v1/runs/{record.id}/questions/q1/answer", json=answer)
     assert response.status_code == 422
+
+
+class _SilentTester(_AskingClaude):
+    """The tester leaves a failed check behind and never asks about it."""
+
+    async def run(
+        self,
+        inv: AgentInvocation,
+        on_progress: ProgressFn,
+        timeout_s: float | None = None,
+        paused: PausedFn | None = None,
+    ) -> ClaudeRunResult:
+        self.invocations.append(inv)
+        reply = self._replies.get(inv.agent, {})
+        calls = [FAILED_WAIT] if inv.agent == "functionality-tester" else []
+        return ClaudeRunResult(ok=True, structured=reply, tool_calls=calls)
+
+
+async def _start_silent(
+    client: AsyncClient, app: FastAPI, settings: Settings, tmp_path: Path
+) -> tuple[str, _SilentTester]:
+    await _setup_repo(settings, tmp_path)
+    fake = _SilentTester(app, _replies(["Publish"], [{"id": "TC-1", "status": "pass"}]))
+    app.dependency_overrides[get_claude] = lambda: fake
+    started = await client.post(
+        "/api/v1/runs/check-change",
+        json={"mode": "mocked", "flow": "Publish a post", "ask_on_failure": True},
+    )
+    return started.json()["id"], fake
+
+
+async def test_failed_checks_the_tester_left_behind_are_asked_before_the_report(
+    client: AsyncClient, app: FastAPI, settings: Settings, tmp_path: Path
+) -> None:
+    run_id, fake = await _start_silent(client, app, settings, tmp_path)
+    try:
+        paused = await _until(
+            client, run_id, lambda d: any(q["status"] == "waiting" for q in d["questions"])
+        )
+        question = paused["questions"][0]
+        assert question["question"].startswith("This page check failed: text 'Published'")
+        assert "qa-reporter" not in [i.agent for i in fake.invocations]  # report waits for you
+        await client.post(
+            f"/api/v1/runs/{run_id}/questions/{question['id']}/answer", json={"expected": True}
+        )
+        await app.state.run_manager.wait()
+    finally:
+        del app.dependency_overrides[get_claude]
+    detail = (await client.get(f"/api/v1/runs/{run_id}")).json()
+    assert detail["verdict"] == "PASS"
+    assert detail["findings"] == []
+
+
+async def test_a_left_behind_check_with_no_answer_still_fails_with_a_readable_finding(
+    client: AsyncClient, app: FastAPI, settings: Settings, tmp_path: Path
+) -> None:
+    settings.ask_answer_timeout_s = 1
+    run_id, _ = await _start_silent(client, app, settings, tmp_path)
+    try:
+        await app.state.run_manager.wait()
+    finally:
+        del app.dependency_overrides[get_claude]
+    detail = (await client.get(f"/api/v1/runs/{run_id}")).json()
+    assert detail["questions"][0]["status"] == "timed_out"
+    assert detail["verdict"] == "FAILING"
+    finding = detail["findings"][0]
+    assert (
+        finding["title"] == "Recorded check failed: text 'Published' is shown: not seen within 10 s"
+    )
+    assert finding["location"] == "During TC-1 · page check"

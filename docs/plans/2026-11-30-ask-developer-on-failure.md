@@ -102,3 +102,17 @@ None. No new dependency (`mcp` and `httpx` are already used by `app/mcp_server.p
   the claude deadline moves with paused time.
 - Frontend: `npm test`. The question card sends yes / no / explanation, and shows answered questions read-only.
 - Manual: a real Check my change against a page with a deliberate wrong expectation; answer from the dashboard.
+
+## Follow-up (2026-11-30, after the first real run)
+
+The first real run (SniffyNest, 8 cases) asked 3 questions and every case passed, but the verdict was FAILING
+because of two recorded checks nobody asked about: a React #418 page error that the browser recorder caught, and a
+`browser_wait_for('Asingh41')` that the tester left behind after confirming the order another way. Changes:
+
+- Safety net: once the Functionality tester finishes, the backend asks about every failed recorded check that no
+  question covered, and waits for the answers before the reporter runs (`ask_about_failed_checks`).
+- The tester is told to ask about console and page errors, failed or repeated API calls, and checks it later found to
+  be fine. It also reads the text for a check from a snapshot instead of guessing it.
+- Check details lose Playwright's terminal colour codes and call log ("not seen within 10 s"). A recorded-check
+  finding's location names the test cases, not the last line of the prompt.
+- The reporter no longer writes a second finding for a failed recorded check.

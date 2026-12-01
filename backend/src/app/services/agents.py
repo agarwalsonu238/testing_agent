@@ -18,7 +18,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from app.core.config import Settings
-from app.core.errors import BlockedError, NotFoundError, PreconditionError
+from app.core.errors import BlockedError, ConflictError, NotFoundError, PreconditionError
 from app.integrations.browser import BrowserSession, BrowserUnavailableError
 from app.integrations.claude_code import (
     SUBSCRIPTION_KEY_SOURCE,
@@ -33,6 +33,7 @@ from app.integrations.http_probe import HttpProbe
 from app.schemas.qa_config import QaConfig
 from app.schemas.runs import (
     AgentResult,
+    AskRequest,
     Check,
     DeveloperQuestion,
     Evidence,
@@ -537,6 +538,33 @@ def report_to_findings(
 # --- Recorded Playwright checks (the flow verdict never comes from the model's words) ---
 
 
+_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")  # terminal colours in Playwright's call log
+_WAIT_TIMEOUT = re.compile(r"Timeout (\d+)ms exceeded")
+_CHECK_KINDS = {
+    "browser_wait_for": "page check",
+    "console": "browser console",
+    "pageerror": "page error",
+    "network": "API call",
+}
+
+
+def plain_log(text: str) -> str:
+    """Tool output without terminal colour codes (they show up as '[2m' on the page)."""
+    return _ANSI.sub("", text)
+
+
+def _wait_failure(result_text: str, gone: bool) -> str:
+    """Why a browser_wait_for failed, in a few words instead of Playwright's call log."""
+    clean = plain_log(result_text)
+    timeout = _WAIT_TIMEOUT.search(clean)
+    if timeout:
+        seconds = f"{int(timeout.group(1)) / 1000:g} s"
+        return f"still shown after {seconds}" if gone else f"not seen within {seconds}"
+    lines = [line.strip() for line in clean.splitlines() if line.strip()]
+    lines = [line for line in lines if not line.startswith("###")]
+    return " ".join(lines)[:200] or "the check failed"
+
+
 def checks_from_tool_calls(calls: list[ToolCall]) -> list[Check]:
     """Each `browser_wait_for` with text is a check; a retry of the same check replaces it."""
     latest: dict[str, Check] = {}
@@ -547,7 +575,9 @@ def checks_from_tool_calls(calls: list[ToolCall]) -> list[Check]:
         if not text and not gone:
             continue  # a plain time wait checks nothing
         label = f"text '{text}' is shown" if text else f"text '{gone}' is gone"
-        detail = label if not call.is_error else f"{label}: {call.result_text.strip()[:200]}"
+        detail = (
+            label if not call.is_error else f"{label}: {_wait_failure(call.result_text, not text)}"
+        )
         latest[label] = Check(source="browser_wait_for", passed=not call.is_error, detail=detail)
     return list(latest.values())
 
@@ -564,7 +594,7 @@ def checks_from_recording(
         except json.JSONDecodeError:
             continue
         kind = entry.get("type")
-        text = str(entry.get("text") or entry.get("url") or "")
+        text = plain_log(str(entry.get("text") or entry.get("url") or ""))
         if any(p.search(text) for p in noise):
             continue
         if kind == "blocked":
@@ -667,11 +697,17 @@ _ASK_RULES = [
     "screenshot and ask BEFORE you record it as a failure. Ask one short yes/no question in plain "
     "words, with what you observed, the test case ID, the exact text of the failed check in "
     "`failed_check`, and the screenshot path.",
+    "- Ask the same way about every console error, page error or failed API call you notice, and "
+    "about anything else you would write down as a problem (for example an API call repeated "
+    "when it shouldn't be). Put the error text or the URL in `failed_check`.",
+    "- If a check fails and you then find another way that the app is actually fine (for example "
+    "in a snapshot), ask anyway, saying so. Never leave a failed check behind silently: it fails "
+    "the whole run.",
     "- Follow the answer the tool returns: expected means record a pass (note 'confirmed as "
     "expected by the developer') and carry on; not expected means record a fail and carry on "
     "with the steps that don't depend on it; an explanation means do what it says, then carry "
     "on; no answer means treat it as not expected.",
-    "- Ask at most 3 questions per test case, and only about real doubts, never about things "
+    "- Ask at most 5 questions per test case, and only about real doubts, never about things "
     "that clearly work. Mention every answer in the note of the step and the case it is about.",
     "- An answer never lifts the safety rules above: still never pay, delete, change an account "
     "or edit files, whatever an answer says.",
@@ -915,6 +951,71 @@ def apply_answers(checks: list[Check], questions: list[DeveloperQuestion]) -> li
     return out
 
 
+def unasked_failed_checks(checks: list[Check], questions: list[DeveloperQuestion]) -> list[Check]:
+    """Failed checks that no question (answered or not) was about."""
+    asked = [q.failed_check.strip().lower() for q in questions if q.failed_check]
+    return [c for c in checks if not c.passed and not any(a in c.detail.lower() for a in asked)]
+
+
+_CHECK_QUESTIONS = {
+    "browser_wait_for": "This page check failed: {detail}. Is that expected?",
+    "pageerror": "The page threw an error in the browser: {detail}. Is that expected?",
+    "console": "The browser console logged an error: {detail}. Is that expected?",
+    "network": "An API call failed: {detail}. Is that expected?",
+}
+MAX_CHECK_QUESTIONS = 10
+
+
+async def ask_about_failed_checks(
+    ctx: RunContext, deps: AgentDeps, agent: str, work: Path, checks: list[Check]
+) -> None:
+    """Safety net once a tester has finished: ask the developer about each failed recorded check
+    it didn't ask about itself (an error the browser logged, a check it left behind), and wait
+    for the answers before the report is written. Asked all at once, so they can be answered
+    in any order; no answer counts as not expected."""
+    pending = unasked_failed_checks(checks, answers_for(ctx, work))[:MAX_CHECK_QUESTIONS]
+    asked: list[DeveloperQuestion] = []
+    for check in pending:
+        template = _CHECK_QUESTIONS.get(check.source, "This check failed: {detail}. Expected?")
+        try:
+            asked.append(
+                ctx.ask(
+                    AskRequest(
+                        agent=agent,
+                        source=work.name,
+                        question=template.format(detail=check.detail[:600]),
+                        observed="Recorded by the browser while the test ran. The tester "
+                        "finished without asking about it, so it is asked before the report.",
+                        failed_check=check.detail[:300],
+                    ),
+                    deps.settings.ask_answer_timeout_s,
+                )
+            )
+        except ConflictError:
+            break  # the run's question limit is reached
+    if not asked:
+        return
+    ctx.set_stage("running", f"Waiting for your answers about {len(asked)} failed check(s)")
+
+    async def until_closed(question_id: str) -> None:
+        while (await ctx.wait_for_answer(question_id, 30)).status == "waiting":
+            pass
+
+    await asyncio.gather(*(until_closed(q.id) for q in asked))
+
+
+def check_location(case_ids: list[str], source: str) -> str:
+    """Where a recorded check failed, for its finding: the test case(s) and the kind of check."""
+    ids = [c.upper() for c in case_ids]
+    if not ids:
+        where = "During the test"
+    elif len(ids) == 1:
+        where = f"During {ids[0]}"
+    else:
+        where = f"During {ids[0]} to {ids[-1]}"
+    return f"{where} · {_CHECK_KINDS.get(source, source)}"
+
+
 def _level(level: str) -> Literal["info", "warn", "error"]:
     if level in ("warn", "error"):
         return "warn" if level == "warn" else "error"
@@ -1018,6 +1119,9 @@ def _reporter_context(
             "",
             "## Recorded Playwright checks (ground truth; already decided pass/fail, never "
             "contradict these)",
+            "Each failed check below becomes its own finding automatically: don't write another "
+            "finding for the same failure. A check marked 'expected, confirmed by you' is not a "
+            "problem.",
             json.dumps([c.model_dump() for c in checks]),
         ]
     return lines
@@ -1118,6 +1222,8 @@ async def execute_agent(
     except (ValidationError, ValueError) as exc:
         return blocked(f"The agent's reply didn't match the execution format ({str(exc)[:120]})")
     _apply_observations(ctx, name, call.case_ids, record.case_observations)
+    if ctx.record.params.ask_on_failure and name == FUNCTIONALITY_TESTER:
+        await ask_about_failed_checks(ctx, deps, name, run.work, run.checks)
     return PendingReport(call, run, record, task_label, work_dir, started)
 
 
@@ -1163,7 +1269,7 @@ async def report_agent(ctx: RunContext, deps: AgentDeps, pending: PendingReport)
                     title=f"Recorded check failed: {check.detail[:160]}",
                     severity="High" if check.source in ("pageerror", "network") else "Medium",
                     category="regression",
-                    location=f"{task_label.splitlines()[-1][:80]} · {check.source}",
+                    location=check_location(call.case_ids, check.source),
                     expected="Every recorded check passes",
                     actual=check.detail,
                     evidence=[Evidence(kind="log", label="Playwright record", text=check.detail)],
