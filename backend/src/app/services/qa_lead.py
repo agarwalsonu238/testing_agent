@@ -20,6 +20,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from app.core.config import Settings
 from app.core.errors import BlockedError, PreconditionError
 from app.integrations import git
 from app.integrations.external_reviewer import ExternalReviewer, ReviewerError, extract_json_object
@@ -167,20 +168,7 @@ async def run_check_change(
     # design and API review.
     s = deps.settings
     calls: list[AgentCall] = []
-    func_cases = _cases_for(ctx, FUNCTIONALITY_TESTER)
-    for i, case in enumerate(func_cases, 1):
-        calls.append(
-            AgentCall(
-                agent=get_agent(s, FUNCTIONALITY_TESTER),
-                task=f"Test case {i} of {len(func_cases)}:\n{case_text(case)}",
-                context=cases_context([case]),
-                mode=mode,
-                case_ids=[case.id],
-                # Distinct evidence folder per case: without it, case 2's screenshots and
-                # recorder log would overwrite case 1's.
-                work_dir_name=f"{FUNCTIONALITY_TESTER}-{i}",
-            )
-        )
+    calls += functionality_calls(s, _cases_for(ctx, FUNCTIONALITY_TESTER), mode)
     for name in review_agents:
         cases = _cases_for(ctx, name)
         if not cases:
@@ -433,6 +421,46 @@ def cases_context(cases: list[TestCase]) -> list[str]:
 _CASE_AGENTS = {FUNCTIONALITY_TESTER, API_CHECKER, CODE_REVIEWER, DESIGN_REVIEWER}
 
 
+def functionality_calls(
+    settings: Settings,
+    cases: list[TestCase],
+    mode: RunMode,
+    route: str | None = None,
+    request: str | None = None,
+) -> list[AgentCall]:
+    """One Functionality tester call per test case.
+
+    Each call starts with a fresh, small context. One call for every case kept the whole run's
+    snapshots and tool results in context, so each of its hundreds of turns re-read up to 300k
+    tokens. `request`, the developer's own words, goes to every call as background, since it can
+    hold what a case leaves out (a test login, an OTP).
+    """
+    agent = get_agent(settings, FUNCTIONALITY_TESTER)
+    background = (
+        [
+            "",
+            "## The developer's request (background only: test just the case above)",
+            request.strip(),
+        ]
+        if request and request.strip()
+        else []
+    )
+    return [
+        AgentCall(
+            agent=agent,
+            task=f"Test case {i} of {len(cases)}:\n{case_text(case)}",
+            context=cases_context([case]) + background,
+            mode=mode,
+            route=route,
+            case_ids=[case.id],
+            # Distinct evidence folder per case: without it, case 2's screenshots and
+            # recorder log would overwrite case 1's.
+            work_dir_name=f"{FUNCTIONALITY_TESTER}-{i}",
+        )
+        for i, case in enumerate(cases, 1)
+    ]
+
+
 def _cases_for(ctx: RunContext, agent: str) -> list[TestCase]:
     """This agent's cases that are actually runnable — a case the Reviewer rejected is `skipped`
     from the start and never reaches an executor."""
@@ -641,6 +669,9 @@ async def run_single_agent(
                     *agent_notes(refs),
                 ]
         call = AgentCall(agent=get_agent(s, agent), task=task, mode=mode, context=context + cases)
+    elif agent == FUNCTIONALITY_TESTER:
+        await _execute_then_report(ctx, deps, functionality_calls(s, approved, mode, route, task))
+        return
     else:
         call = AgentCall(
             agent=get_agent(s, agent), task=task, mode=mode, route=route, context=cases

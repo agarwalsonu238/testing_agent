@@ -72,6 +72,20 @@ def test_test_writer_may_only_write_in_the_test_folder() -> None:
     assert "mcp__playwright__browser_run_code_unsafe" in disallowed
 
 
+def test_tester_cannot_read_its_screenshots_or_page_snapshots(tmp_path: Path) -> None:
+    tester = load_agents(QA_DIR / "agents")["functionality-tester"]
+    work = tmp_path / "agent-output" / "functionality-tester-1"
+    _, denied = permission_rules(tester, work=work)
+    root = work.resolve().as_posix()
+    # `//` makes Claude Code read the rule as an absolute path.
+    assert f"Read(/{root}/**/*.png)" in denied
+    assert f"Read(/{root}/**/*.yml)" in denied
+    assert "Read" in permission_rules(tester, work=work)[0]  # other files stay readable
+    # A `{work}` rule is left out when there is no evidence folder to point it at.
+    _, without_work = permission_rules(tester)
+    assert not any(rule.startswith("Read(") for rule in without_work)
+
+
 def test_parse_agent_file_requires_frontmatter() -> None:
     with pytest.raises(ValueError, match="frontmatter"):
         parse_agent_file("no frontmatter")
@@ -285,7 +299,26 @@ def test_init_page_and_mcp_config_are_generated(tmp_path: Path) -> None:
     assert "@playwright/mcp@0.0.85" in args  # pinned
     assert args[args.index("--browser") + 1] == "chrome"
     assert args[args.index("--init-page") + 1] == str(init)
+    # Screenshots are saved to disk but never sent to the model: an image in the context is
+    # paid for on every later turn.
+    assert args[args.index("--image-responses") + 1] == "omit"
     assert started  # so the caller skips --json-schema, which would start the agent first
+
+    seeing = tmp_path / "seeing.json"
+    write_mcp_config(
+        seeing,
+        settings=Settings(chrome_devtools_mcp=False, figma_mcp_url=None),
+        servers=["playwright"],
+        output_dir=tmp_path,
+        init_page=None,
+        storage_state=None,
+        viewport="1440x900",
+        image_responses=True,  # the Design reviewer
+    )
+    assert (
+        "--image-responses"
+        not in json.loads(seeing.read_text())["mcpServers"]["playwright"]["args"]
+    )
 
     none = tmp_path / "none.json"
     assert not write_mcp_config(

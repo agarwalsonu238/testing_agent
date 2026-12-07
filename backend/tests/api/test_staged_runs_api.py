@@ -93,6 +93,48 @@ async def test_each_case_result_is_written_to_its_own_case_only(
     assert detail["stage"] == "done" and detail["awaiting_approval"] is False
 
 
+async def test_single_tester_run_still_plans_reviews_then_tests_each_case_on_its_own(
+    client: AsyncClient, app: FastAPI, settings: Settings, tmp_path: Path
+) -> None:
+    """One tester call per case keeps each call's context small, so the run uses far fewer
+    tokens; the cases are still planned and reviewed first, and reported after testing."""
+    await _setup_repo(settings, tmp_path)
+    fake = _FakeClaudeCode(
+        _replies(
+            ["Book", "Cancel", "Rebook"],
+            [{"id": "TC-1", "status": "pass"}, {"id": "TC-2", "status": "pass"}],
+        )
+    )
+    app.dependency_overrides[get_claude] = lambda: fake
+    try:
+        response = await client.post(
+            "/api/v1/runs/agent",
+            json={
+                "agent": "functionality-tester",
+                "task": "Book, cancel, rebook",
+                "mode": "mocked",
+            },
+        )
+        assert response.status_code == 202
+        await app.state.run_manager.wait()
+    finally:
+        del app.dependency_overrides[get_claude]
+
+    assert fake.agents_called == [
+        "qa-lead",
+        "test-case-reviewer",
+        *["functionality-tester"] * 3,
+        *["qa-reporter"] * 3,
+    ]
+    testers = [i for i in fake.invocations if i.agent == "functionality-tester"]
+    for n, (inv, title) in enumerate(zip(testers, ["Book", "Cancel", "Rebook"], strict=True), 1):
+        assert f"Test case {n} of 3:\nTC-{n}: {title}" in inv.prompt
+        assert inv.raw_log.parent.name == f"functionality-tester-{n}"
+        assert "Book, cancel, rebook" in inv.prompt  # the developer's words, as background
+        others = {"Book", "Cancel", "Rebook"} - {title}
+        assert not any(f"TC-{m}: {o}" in inv.prompt for m in (1, 2, 3) for o in others)
+
+
 async def test_run_pauses_for_approval_and_skips_what_the_developer_skips(
     client: AsyncClient, app: FastAPI, settings: Settings, tmp_path: Path
 ) -> None:

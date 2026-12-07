@@ -16,7 +16,12 @@ from app.core.errors import ConflictError
 from app.integrations import claude_code
 from app.integrations.claude_code import AgentInvocation, ClaudeCode
 from app.schemas.runs import AskRequest, Check, DeveloperQuestion, RunParams
-from app.services.agents import apply_answers, write_mcp_config
+from app.services.agents import (
+    apply_answers,
+    drop_screenshots,
+    expected_only_screenshots,
+    write_mcp_config,
+)
 from app.services.findings import IgnoreList
 from app.services.run_manager import RunContext
 from app.services.run_store import RunStore
@@ -205,6 +210,40 @@ def test_screenshot_outside_the_run_folder_is_dropped(tmp_path: Path) -> None:
     dropped = ctx.ask(_ask().model_copy(update={"screenshot": str(outside)}), 60)
     assert kept.screenshot == "agent-output/step-1.png"
     assert dropped.screenshot is None
+
+
+# --- A screenshot taken only to ask is removed once the answer is "expected" ---
+
+
+def test_only_screenshots_of_expected_answers_are_dropped() -> None:
+    questions = [
+        _question(id="q1", status="answered", expected=True, screenshot="a/step-1.png"),
+        _question(id="q2", status="answered", expected=False, screenshot="a/step-2.png"),
+        _question(id="q3", status="answered", expected=None, note="log in", screenshot="a/s3.png"),
+        _question(id="q4", status="timed_out", screenshot="a/step-4.png"),
+        # The same screenshot also backs a "not expected" answer, so it is kept.
+        _question(id="q5", status="answered", expected=True, screenshot="a/step-2.png"),
+    ]
+    assert expected_only_screenshots(questions) == {"a/step-1.png"}
+
+
+def test_dropping_a_screenshot_deletes_it_and_unlinks_its_question(tmp_path: Path) -> None:
+    ctx = _ctx(tmp_path)
+    shot = ctx.dir / "agent-output" / "functionality-tester-1" / "step-1.png"
+    shot.parent.mkdir(parents=True)
+    shot.write_bytes(b"png")
+    kept = shot.with_name("step-2.png")
+    kept.write_bytes(b"png")
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"png")
+    questions = [
+        _question(id="q1", status="answered", expected=True, screenshot=ctx.rel(shot)),
+        _question(id="q2", status="answered", expected=False, screenshot=ctx.rel(kept)),
+    ]
+    drop_screenshots(ctx, questions, {ctx.rel(shot), "../../outside.png"})
+    assert not shot.exists() and kept.exists()
+    assert outside.exists()  # never deletes anything outside the run folder
+    assert [q.screenshot for q in questions] == [None, ctx.rel(kept)]
 
 
 # --- Claude Code's timeout leaves out time spent waiting for the developer ---

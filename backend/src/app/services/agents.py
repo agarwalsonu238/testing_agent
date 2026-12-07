@@ -101,6 +101,9 @@ class AgentDefinition:
     allow: list[str] = field(
         default_factory=list
     )  # extra permission rules ({tests_dir} placeholder)
+    # Denied permission rules; `{work}` becomes the call's evidence folder as an absolute
+    # `//path` rule, e.g. `Read({work}/**/*.png)` keeps the agent from opening its screenshots.
+    deny: list[str] = field(default_factory=list)
     mcp: list[str] = field(default_factory=list)  # playwright, chrome-devtools, figma
     model: str | None = None
 
@@ -127,6 +130,7 @@ def parse_agent_file(text: str) -> AgentDefinition:
         prompt=match.group(2).strip(),
         tools=_split(meta.get("tools", "")),
         allow=_split(meta.get("allow", "")),
+        deny=_split(meta.get("deny", "")),
         mcp=_split(meta.get("mcp", "")),
         model=meta.get("model") or None,
     )
@@ -160,15 +164,25 @@ def agents_json(agents: dict[str, AgentDefinition]) -> str:
     return json.dumps(payload)
 
 
-def permission_rules(agent: AgentDefinition, tests_dir: str = "") -> tuple[list[str], list[str]]:
+def permission_rules(
+    agent: AgentDefinition, tests_dir: str = "", work: Path | None = None
+) -> tuple[list[str], list[str]]:
     """(allowed, disallowed) for `--permission-mode dontAsk`.
 
     Read-only and MCP tools in the agent's list are pre-approved. Writing tools are only
     allowed through explicit path rules (the Test writer's test folder); everything else is denied.
+    The agent's own `deny` rules are added; one naming `{work}` only when `work` is given.
     """
     allowed = [t for t in agent.tools if t not in WRITE_TOOLS]
     allowed += [rule.replace("{tests_dir}", tests_dir.strip("/")) for rule in agent.allow]
     disallowed = [t for t in WRITE_TOOLS if t not in agent.tools] + list(ALWAYS_DENIED)
+    for rule in agent.deny:
+        if "{work}" in rule:
+            if work is None:
+                continue
+            # Claude Code reads `//` as an absolute path; a bare path is relative to the cwd.
+            rule = rule.replace("{work}", "/" + work.resolve().as_posix())
+        disallowed.append(rule)
     return allowed, disallowed
 
 
@@ -199,10 +213,14 @@ def write_mcp_config(
     storage_state: Path | None,
     viewport: str,
     ask_env: dict[str, str] | None = None,
+    image_responses: bool = False,
 ) -> bool:
     """Write the run's MCP config; True when it starts at least one server.
 
     `ask_env` (the ask server's QA_ASK_* settings) adds the `developer` server; None leaves it out.
+    Playwright never sends images to the model unless `image_responses` is set: screenshots are
+    still saved to the evidence folder, and an image left in the context is paid for on every
+    later turn.
     """
     config: dict[str, Any] = {}
     if "playwright" in servers:
@@ -219,6 +237,8 @@ def write_mcp_config(
         ]
         if settings.browser_headless:
             args.append("--headless")
+        if not image_responses:
+            args += ["--image-responses", "omit"]
         if init_page is not None:
             args += ["--init-page", str(init_page)]
         if storage_state is not None:
@@ -746,8 +766,8 @@ def build_prompt(
             if call.mode == "mocked"
             else " — real backend, shared test account only."
         ),
-        f"- Evidence folder: {work}. Save every screenshot with an absolute `filename` inside "
-        f"this folder (for example {work}/step-1.png). Never write files anywhere else.",
+        f"- Evidence folder: {work}. Save any screenshot you take with an absolute `filename` "
+        f"inside this folder (for example {work}/step-1.png). Never write files anywhere else.",
         f"- Risky endpoints are blocked at the network level: {risky}. Never try to make a "
         "payment, transfer, deletion or account change.",
         "- Only the shared test account or the mock login may be used, never a real "
@@ -834,9 +854,11 @@ async def invoke_agent(ctx: RunContext, deps: AgentDeps, call: AgentCall) -> Age
         storage_state=state,
         viewport=call.viewport,
         ask_env=_ask_env(s, ctx, name, work.name) if ask else None,
+        # The Design reviewer compares the page with the design, so it may need to see it.
+        image_responses=name == DESIGN_REVIEWER,
     )
 
-    allowed, disallowed = permission_rules(call.agent, call.tests_dir)
+    allowed, disallowed = permission_rules(call.agent, call.tests_dir, work)
     invocation = AgentInvocation(
         prompt=build_prompt(call, deps, work, guard, ask=ask),
         cwd=cwd,
@@ -949,6 +971,37 @@ def apply_answers(checks: list[Check], questions: list[DeveloperQuestion]) -> li
             )
         )
     return out
+
+
+def expected_only_screenshots(questions: list[DeveloperQuestion]) -> set[str]:
+    """Screenshots (relative to the run folder) that only questions answered "expected" use.
+
+    The tester takes a screenshot to ask about a possible failure; once the developer says it is
+    expected, it is evidence of nothing. One that an open, "not expected" or explained question
+    also uses is kept.
+    """
+
+    def expected(q: DeveloperQuestion) -> bool:
+        return q.status == "answered" and q.expected is True
+
+    used = {q.screenshot for q in questions if q.screenshot and not expected(q)}
+    return {q.screenshot for q in questions if q.screenshot and expected(q)} - used
+
+
+def drop_screenshots(
+    ctx: RunContext, questions: list[DeveloperQuestion], dropped: set[str]
+) -> None:
+    """Delete the dropped screenshot files and unlink them from their questions."""
+    for rel in sorted(dropped):
+        with contextlib.suppress(OSError, ValueError):
+            path = (ctx.dir / rel).resolve()
+            if path.is_relative_to(ctx.dir.resolve()):
+                path.unlink(missing_ok=True)
+    for q in questions:
+        if q.screenshot in dropped:
+            q.screenshot = None
+    if dropped:
+        ctx.save()
 
 
 def unasked_failed_checks(checks: list[Check], questions: list[DeveloperQuestion]) -> list[Check]:
@@ -1260,6 +1313,9 @@ async def report_agent(ctx: RunContext, deps: AgentDeps, pending: PendingReport)
 
     _apply_case_results(ctx, name, call.case_ids, report.case_results)
     findings = report_to_findings(report, name, ctx.dir, call.designs)
+    dropped = expected_only_screenshots(questions)
+    for finding in findings:
+        finding.evidence = [e for e in finding.evidence if e.path not in dropped]
     for check in checks:
         if not check.passed and call.agent.name == FUNCTIONALITY_TESTER:
             findings.append(
@@ -1286,10 +1342,14 @@ async def report_agent(ctx: RunContext, deps: AgentDeps, pending: PendingReport)
         )
         for s in report.steps
     ]
+    for step in steps:
+        if step.screenshot in dropped:
+            step.screenshot = None
     referenced |= {s.screenshot for s in steps if s.screenshot}
+    drop_screenshots(ctx, questions, dropped)
     for image in sorted(run.work.glob("*.png")):
         rel = image.resolve().relative_to(ctx.dir).as_posix()
-        if rel not in referenced:
+        if rel not in referenced and rel not in dropped:
             ctx.add_artifact(f"{run.work.name}: {image.name}", image, "screenshot")
 
     if name == FUNCTIONALITY_TESTER:
